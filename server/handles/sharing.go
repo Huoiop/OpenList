@@ -43,6 +43,22 @@ func SharingGet(c *gin.Context, req *FsGetReq) {
 			url += "?pwd=" + s.Pwd
 		}
 	}
+	var related []model.Obj
+	if !obj.IsDir() && utils.GetFileType(obj.GetName()) == conf.VIDEO {
+		// 列出分享范围内的同级文件（同名弹幕/字幕等），供前端预览播放器使用。
+		// 单文件分享在根路径取到的就是文件本身，cleanPath 为 "/" 时不能再去列
+		// 宿主机上的兄弟文件；列表失败（如单文件分享）时静默忽略。
+		if cleanPath := utils.FixAndCleanPath(path); cleanPath != "/" {
+			_, sameLevelFiles, err := sharing.List(c.Request.Context(), sid, stdpath.Dir(cleanPath), model.SharingListArgs{
+				Refresh:  false,
+				Pwd:      req.Password,
+				ClientIP: c.ClientIP(),
+			})
+			if err == nil {
+				related = filterRelated(sameLevelFiles, obj)
+			}
+		}
+	}
 	thumb, _ := model.GetThumb(obj)
 	common.SuccessResp(c, FsGetResp{
 		ObjResp: ObjResp{
@@ -61,8 +77,31 @@ func SharingGet(c *gin.Context, req *FsGetReq) {
 		Readme:   s.Readme,
 		Header:   s.Header,
 		Provider: "unknown",
-		Related:  nil,
+		Related:  toSharingRelatedResp(related),
 	})
+}
+
+// toSharingRelatedResp 构造分享响应的 related 列表。
+// 分享访问者只能通过 /sd 取文件（由分享自身校验密码与访问次数），
+// 因此与 SharingList 一致，不签发 /d、/p 使用的 Sign。
+func toSharingRelatedResp(objs []model.Obj) []ObjResp {
+	var resp []ObjResp
+	for _, obj := range objs {
+		thumb, _ := model.GetThumb(obj)
+		resp = append(resp, ObjResp{
+			Name:        obj.GetName(),
+			Size:        obj.GetSize(),
+			IsDir:       obj.IsDir(),
+			Modified:    obj.ModTime(),
+			Created:     obj.CreateTime(),
+			HashInfoStr: obj.GetHash().String(),
+			HashInfo:    obj.GetHash().Export(),
+			Sign:        "",
+			Thumb:       thumb,
+			Type:        utils.GetObjType(obj.GetName(), obj.IsDir()),
+		})
+	}
+	return resp
 }
 
 func SharingList(c *gin.Context, req *ListReq) {
