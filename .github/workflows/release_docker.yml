@@ -3,38 +3,33 @@ name: Release builds (Docker)
 on:
   workflow_dispatch:
     inputs:
-      manual_tag:
-        description: 'Tag name (like v0.1.0). Required if as_latest is true.'
-        required: false
+      release_tag:
+        description: 'GitHub Release tag (e.g. v4.2.10)'
+        required: true
         type: string
-      as_latest:
-        description: 'Tag as latest?'
+      release_name:
+        description: 'GitHub Release title (leave empty to use the tag)'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: 'Mark the release as a prerelease'
         required: true
         default: 'false'
         type: choice
         options:
-          - 'true'
           - 'false'
-  push:
-    tags:
-      - 'v*'
+          - 'true'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
-  DOCKERHUB_ORG_NAME: ${{ vars.DOCKERHUB_ORG_NAME || 'openlistteam' }}
-  GHCR_ORG_NAME: ${{ vars.GHCR_ORG_NAME || 'openlistteam' }}
-  IMAGE_NAME: openlist-git
-  IMAGE_NAME_DOCKERHUB: openlist
-  REGISTRY: ghcr.io
   ARTIFACT_NAME: 'binaries_docker_release'
-  RELEASE_PLATFORMS: 'linux/amd64,linux/arm64,linux/arm/v7,linux/386,linux/arm/v6,linux/ppc64le,linux/riscv64,linux/loong64' ### Temporarily disable Docker builds for linux/s390x architectures for unknown reasons.
-  IMAGE_PUSH: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
 
 permissions:
-  packages: write
+  contents: read
 
 jobs:
   build_binary:
@@ -77,35 +72,18 @@ jobs:
             !build/*.tgz
             !build/musl-libs/**
 
-  release_docker:
+  build_docker_image:
     needs: build_binary
-    name: Release Docker image
+    name: Build Docker image (${{ matrix.image }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        image: ["latest", "ffmpeg", "aria2", "aio"]
-        include:
-          - image: "latest"
-            base_image_tag: "base"
-            build_arg: ""
-            tag_favor: ""
-          - image: "ffmpeg"
-            base_image_tag: "ffmpeg"
-            build_arg: INSTALL_FFMPEG=true
-            tag_favor: "suffix=-ffmpeg,onlatest=true"
-          - image: "aria2"
-            base_image_tag: "aria2"
-            build_arg: INSTALL_ARIA2=true
-            tag_favor: "suffix=-aria2,onlatest=true"
-          - image: "aio"
-            base_image_tag: "aio"
-            build_arg: |
-              INSTALL_FFMPEG=true
-              INSTALL_ARIA2=true
-            tag_favor: "suffix=-aio,onlatest=true"
+        image: ["base", "ffmpeg", "aria2", "aio"]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ${{ env.ARTIFACT_NAME }}
@@ -117,46 +95,92 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-      - name: Login to GitHub Container Registry
-        if: env.IMAGE_PUSH == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build image tarballs
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
 
-      - name: Login to DockerHub Container Registry
-        if: env.IMAGE_PUSH == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          username: ${{ vars.DOCKERHUB_ORG_NAME_BACKUP || env.DOCKERHUB_ORG_NAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          extra_args=()
+          case "$IMAGE" in
+            base) ;;
+            ffmpeg) extra_args=(--build-arg INSTALL_FFMPEG=true) ;;
+            aria2) extra_args=(--build-arg INSTALL_ARIA2=true) ;;
+            aio) extra_args=(--build-arg INSTALL_FFMPEG=true --build-arg INSTALL_ARIA2=true) ;;
+            *) echo "Unknown image variant: $IMAGE" >&2; exit 1 ;;
+          esac
 
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
-        with:
-          images: |
-            ${{ env.REGISTRY }}/${{ env.GHCR_ORG_NAME }}/${{ env.IMAGE_NAME }}
-            ${{ env.DOCKERHUB_ORG_NAME }}/${{ env.IMAGE_NAME_DOCKERHUB }}
-          tags: >
-            ${{ github.event_name == 'workflow_dispatch'
-                && format('type=raw,value={0}', github.event.inputs.manual_tag)
-              || format('type=raw,value={0}', github.ref_name) }}
-          flavor: |
-            latest=${{ github.event_name == 'push' || github.event.inputs.as_latest == 'true' }}
-            ${{ matrix.tag_favor }}
+          # platform:slug pairs; adjust this list to build fewer arches
+          for entry in \
+            "linux/amd64:linux-amd64" \
+            "linux/arm64:linux-arm64" \
+            "linux/arm/v7:linux-arm-v7" \
+            "linux/386:linux-386" \
+            "linux/arm/v6:linux-arm-v6" \
+            "linux/ppc64le:linux-ppc64le" \
+            "linux/riscv64:linux-riscv64" \
+            "linux/loong64:linux-loong64"; do
+            platform="${entry%%:*}"
+            slug="${entry##*:}"
+            echo "::group::Building ${IMAGE} for ${platform}"
+            docker buildx build \
+              --file Dockerfile.ci \
+              --platform "$platform" \
+              --build-arg "BASE_IMAGE_TAG=${IMAGE}" \
+              "${extra_args[@]}" \
+              --provenance=false \
+              --tag "openlist:${IMAGE}-${slug}" \
+              --output "type=docker,dest=dist/openlist-${IMAGE}-${slug}.tar" \
+              .
+            echo "::endgroup::"
+          done
 
-      - name: Build and push
-        id: docker_build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+          gzip -f dist/*.tar
+
+      - name: Upload image tarballs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          context: .
-          file: Dockerfile.ci
-          push: ${{ env.IMAGE_PUSH == 'true' }}
-          build-args: |
-            BASE_IMAGE_TAG=${{ matrix.base_image_tag }}
-            ${{ matrix.build_arg }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: ${{ env.RELEASE_PLATFORMS }}
+          name: docker-image-${{ matrix.image }}
+          path: dist/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  publish_release:
+    needs: build_docker_image
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download image tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: docker-image-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_NAME: ${{ inputs.release_name }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          title="${RELEASE_NAME:-$RELEASE_TAG}"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --title "$title" --prerelease="$PRERELEASE"
+          else
+            gh release create "$RELEASE_TAG" --title "$title" --target "$GITHUB_SHA" --generate-notes --prerelease="$PRERELEASE"
+          fi
+          gh release upload "$RELEASE_TAG" dist/* --clobber
+          echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
