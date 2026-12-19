@@ -52,12 +52,12 @@ jobs:
 
       - name: Download Musl Library
         if: steps.cache-musl.outputs.cache-hit != 'true'
-        run: bash build.sh prepare docker-multiplatform
+        run: bash build.sh prepare docker-amd64
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build go binary (release)
-        run: bash build.sh release docker-multiplatform
+        run: bash build.sh release docker-amd64
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FRONTEND_REPO: ${{ vars.FRONTEND_REPO }}
@@ -89,13 +89,10 @@ jobs:
           name: ${{ env.ARTIFACT_NAME }}
           path: 'build/'
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-      - name: Build image tarballs
+      - name: Build image tarball
         env:
           IMAGE: ${{ matrix.image }}
         run: |
@@ -111,30 +108,15 @@ jobs:
             *) echo "Unknown image variant: $IMAGE" >&2; exit 1 ;;
           esac
 
-          # platform:slug pairs; adjust this list to build fewer arches
-          for entry in \
-            "linux/amd64:linux-amd64" \
-            "linux/arm64:linux-arm64" \
-            "linux/arm/v7:linux-arm-v7" \
-            "linux/386:linux-386" \
-            "linux/arm/v6:linux-arm-v6" \
-            "linux/ppc64le:linux-ppc64le" \
-            "linux/riscv64:linux-riscv64" \
-            "linux/loong64:linux-loong64"; do
-            platform="${entry%%:*}"
-            slug="${entry##*:}"
-            echo "::group::Building ${IMAGE} for ${platform}"
-            docker buildx build \
-              --file Dockerfile.ci \
-              --platform "$platform" \
-              --build-arg "BASE_IMAGE_TAG=${IMAGE}" \
-              "${extra_args[@]}" \
-              --provenance=false \
-              --tag "openlist:${IMAGE}-${slug}" \
-              --output "type=docker,dest=dist/openlist-${IMAGE}-${slug}.tar" \
-              .
-            echo "::endgroup::"
-          done
+          docker buildx build \
+            --file Dockerfile.ci \
+            --platform linux/amd64 \
+            --build-arg "BASE_IMAGE_TAG=${IMAGE}" \
+            "${extra_args[@]}" \
+            --provenance=false \
+            --tag "openlist:${IMAGE}-linux-amd64" \
+            --output "type=docker,dest=dist/openlist-${IMAGE}-linux-amd64.tar" \
+            .
 
           gzip -f dist/*.tar
 

@@ -233,6 +233,17 @@ PrepareBuildDockerMusl() {
   done
 }
 
+PrepareBuildDockerMuslAmd64() {
+  mkdir -p build/musl-libs
+  BASE="https://github.com/OpenListTeam/musl-compilers/releases/latest/download/"
+  i="x86_64-linux-musl-cross"
+  url="${BASE}${i}.tgz"
+  lib_tgz="build/${i}.tgz"
+  curl -fsSL -o "${lib_tgz}" "${url}"
+  tar xf "${lib_tgz}" --strip-components 1 -C build/musl-libs
+  rm -f "${lib_tgz}"
+}
+
 BuildDockerMultiplatform() {
   go mod download
 
@@ -272,6 +283,24 @@ BuildDockerMultiplatform() {
     CGO_LDFLAGS="-static" go build -o build/${docker_arch%%-*}/${docker_arch##*-}/"$appName" -ldflags="$docker_lflags" -tags=jsoniter .
     AssertStaticBinary "build/${docker_arch%%-*}/${docker_arch##*-}/$appName"
   done
+}
+
+BuildDockerAmd64() {
+  go mod download
+
+  # run PrepareBuildDockerMuslAmd64 before build
+  export PATH=$PATH:$PWD/build/musl-libs/bin
+
+  docker_lflags="$(GetMuslStaticLdflags)"
+  export CGO_ENABLED=1
+  export GOOS=linux
+  export GOARCH=amd64
+  export CC=x86_64-linux-musl-gcc
+  build_tags=$(GetBuildTagsForTarget linux-amd64)
+  mkdir -p build/linux/amd64
+  echo "building for linux-amd64"
+  CGO_LDFLAGS="-static" go build -o build/linux/amd64/"$appName" -ldflags="$docker_lflags" -tags="$build_tags" .
+  AssertStaticBinary "build/linux/amd64/$appName"
 }
 
 BuildRelease() {
@@ -614,7 +643,7 @@ for arg in "$@"; do
         buildType="$arg"
       fi
       ;;
-    docker|docker-multiplatform|linux_musl_arm|linux_musl|android|freebsd|web)
+    docker|docker-multiplatform|docker-amd64|linux_musl_arm|linux_musl|android|freebsd|web)
       if [ -z "$dockerType" ]; then
         dockerType="$arg"
       fi
@@ -633,6 +662,8 @@ if [ "$buildType" = "dev" ]; then
     BuildDocker
   elif [ "$dockerType" = "docker-multiplatform" ]; then
       BuildDockerMultiplatform
+  elif [ "$dockerType" = "docker-amd64" ]; then
+      BuildDockerAmd64
   elif [ "$dockerType" = "web" ]; then
     echo "web only"
   else
@@ -648,6 +679,8 @@ elif [ "$buildType" = "release" -o "$buildType" = "beta" ]; then
     BuildDocker
   elif [ "$dockerType" = "docker-multiplatform" ]; then
     BuildDockerMultiplatform
+  elif [ "$dockerType" = "docker-amd64" ]; then
+    BuildDockerAmd64
   elif [ "$dockerType" = "linux_musl_arm" ]; then
     BuildReleaseLinuxMuslArm
     MakeRelease "md5-linux-musl-arm.txt"
@@ -669,6 +702,8 @@ elif [ "$buildType" = "release" -o "$buildType" = "beta" ]; then
 elif [ "$buildType" = "prepare" ]; then
   if [ "$dockerType" = "docker-multiplatform" ]; then
     PrepareBuildDockerMusl
+  elif [ "$dockerType" = "docker-amd64" ]; then
+    PrepareBuildDockerMuslAmd64
   fi
 elif [ "$buildType" = "zip" ]; then
   if [ -n "$otherParam" ]; then
@@ -680,7 +715,7 @@ elif [ "$buildType" = "zip" ]; then
   fi
 else
   echo -e "Parameter error"
-  echo -e "Usage: $0 {dev|beta|release|zip|prepare} [docker|docker-multiplatform|linux_musl_arm|linux_musl|android|freebsd|web] [other_params]"
+  echo -e "Usage: $0 {dev|beta|release|zip|prepare} [docker|docker-multiplatform|docker-amd64|linux_musl_arm|linux_musl|android|freebsd|web] [other_params]"
   echo -e "Examples:"
   echo -e "  $0 dev"
   echo -e "  $0 dev docker"
